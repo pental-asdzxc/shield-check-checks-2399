@@ -149,7 +149,8 @@ base_sha=''
 merge_base_sha=''
 last_log=''
 # `transient` when the job broke on the edge (a fetch or token exchange kept
-# refused) before any repository code ran, so the server may run it again.
+# refused, or composer lost a package download to a 429, a 5xx or the network)
+# before any repository code ran, so the server may run it again.
 failure_reason=''
 reporting=false
 sandbox_env=()
@@ -1908,10 +1909,26 @@ composer_install() {
         composer install --no-interaction --no-progress --prefer-dist "$@"
 }
 
+# Marks a failed composer install transient when its log shows a package
+# download that GitHub or the network lost: an HTTP 429 or 5xx on a file, or a
+# curl failure (resolve, connect, HTTP/2 framing or stream, timeout, TLS,
+# reset). Composer prints both before any repository script ran. A 4xx, a
+# resolution error or a failing script is the repository's own and stays
+# unmarked.
+mark_install_transient() {
+    local log="$state/install.log"
+    local lost='could not be downloaded \(HTTP/[0-9.]+ (429|5[0-9]{2})|curl error (6|7|16|18|28|35|52|55|56|92) '
+
+    if [ -f "$log" ] && grep -Eq "$lost" "$log"; then
+        failure_reason=transient
+    fi
+}
+
 # Composer first (with the given flags), then the manifest's setup list.
 laravel_setup() {
     say 'install'
     if ! composer_install "$@"; then
+        mark_install_transient
         return 1
     fi
 
@@ -2013,6 +2030,14 @@ run_warm() {
     say 'warm'
     if composer_install --no-scripts --no-plugins; then
         status=passed
+        return 0
+    fi
+
+    # A download lost to the edge errors the job, so the run may retry; any
+    # other install failure is the repository's own and fails it.
+    mark_install_transient
+    if [ "$failure_reason" = transient ]; then
+        status=errored
     else
         status=failed
     fi
