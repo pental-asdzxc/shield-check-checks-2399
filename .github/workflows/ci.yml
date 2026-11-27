@@ -11,9 +11,11 @@ name: CI
 # name is the job's display name and what ci-job checks against its token,
 # role is lint, aux, warm, test, flutter-lint, flutter-warm or flutter-test,
 # shard is 0 when the role is not sharded, and save is true only on a warm
-# role of a main run. Images are pinned by digest so a push to a mutable tag
-# cannot change what runs with id-token: write. api, token_audience and
-# results_audience are the server's base URL and the two OIDC audiences.
+# role of a main run. An entry may add an integer timeout_minutes, the job's
+# own cap (see timeout-minutes below). Images are pinned by digest so a push
+# to a mutable tag cannot change what runs with id-token: write. api,
+# token_audience and results_audience are the server's base URL and the two
+# OIDC audiences.
 # Everything private (the source, the commits, the manifest, the scope)
 # arrives at runtime through the OIDC token exchange inside ci-job and never
 # touches this file, the run name or the log.
@@ -52,9 +54,12 @@ jobs:
   ci:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    # Below the server's 30-minute run timeout, which counts from the claim
-    # and so includes queueing; a job still allowed to run is never reaped.
-    timeout-minutes: 20
+    # A test, build or deploy entry sends no timeout_minutes and gets 20,
+    # below the server's 30-minute run timeout, which counts from the claim
+    # and so includes queueing. An agent entry sends its own cap, always
+    # below that agent's run timeout, so a job still allowed to run is
+    # never reaped.
+    timeout-minutes: ${{ matrix.timeout_minutes || 20 }}
     strategy:
       fail-fast: false
       matrix:

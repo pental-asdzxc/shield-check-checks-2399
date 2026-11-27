@@ -89,7 +89,9 @@
 # cache nothing else can seed. run hands that file to ci-agent, which does the
 # whole run as root and leaves nothing behind; its exit code becomes the
 # status (0 passed, 10 errored, every other code failed), every uid 2000
-# process is killed, and only then {ci_run_id, status, duration_s} is posted.
+# process is killed, and only then {ci_run_id, status, duration_s} is posted; a
+# pushing run adds progress {push, head_sha, note}, the note being the file the
+# answer's progress.path names, copied by ci-agent run, never in a log.
 # errored means the run ran out of time or was cut by a signal or a cancel, and
 # the server does not retry it; failed covers every other end, an answer that
 # never arrived or was refused, a bundle or clone failure, an internal error,
@@ -136,6 +138,9 @@ CI_BUILD_WAIT_SECONDS="${CI_BUILD_WAIT_SECONDS:-240}"
 # abandons a row the job has not started within its own 150 s, after which the
 # answer is a final 409.
 CI_AGENT_WAIT_SECONDS="${CI_AGENT_WAIT_SECONDS:-150}"
+# A developer run's push exchange waits this long for a server that answers 503 while the session is not
+# terminal yet.
+CI_AGENT_PUSH_WAIT_SECONDS="${CI_AGENT_PUSH_WAIT_SECONDS:-90}"
 # How long report waits for ci-live's last flush before it kills the uploader.
 CI_LIVE_STOP_SECONDS="${CI_LIVE_STOP_SECONDS:-15}"
 api="${CI_API:-}"
@@ -183,6 +188,10 @@ build_note=''
 agent_job=false
 agent_started=false
 agent_outcome=''
+# A pushing (developer) run, known once run read its answer, and how its push ended: pushed, empty, refused, failed,
+# or empty when no push was tried. Its results carry both as progress.
+agent_pushing=false
+agent_push=''
 # The token door's last answer to a deploy, a build or an agent: its HTTP status and the server's error code.
 exchange_code=''
 exchange_reason=''
@@ -3231,13 +3240,17 @@ exchange_agent() {
 # a plugin path is what the server's plugin writer takes, any relative path without an empty, `.` or `..` segment,
 # a control character or a backslash; the bundle
 # names a sha512 integrity; start and prompt are argument lists; the source is a plain owner/repo, a token, a
-# pull request ref, a 40 hex sha and a git ticket or null, since the repository, ticket and ref reach a git config
-# root reads and a newline there would start a new key. Everything else is ci-agent's to read. Prints the names of
-# the fields that fail.
+# pull request ref and a 40 hex sha (a sparse checkout, the default) or a branch ref and no sha (a full checkout),
+# and a git ticket or null, since the repository, ticket and ref reach a git config root reads and a newline there
+# would start a new key; a push, only on a full checkout, names a branch ref; a progress, only beside a push, names
+# the note root reads after the run, a relative path of safe segments. Everything else is ci-agent's to read. Prints
+# the names of the fields that fail.
 agent_answer_problems() {
     jq -r '
         def text(pattern): type == "string" and test(pattern);
+        def branch: text("\\Arefs/heads/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\z") and (contains("..") | not);
         def segment: text("\\A[A-Za-z0-9._-]+\\z") and . != "." and . != "..";
+        def note_path: type == "string" and length >= 1 and length <= 256 and (split("/") | all(segment));
         def plugin_path: type == "string" and length >= 1 and length <= 1024 and (test("[[:cntrl:]\\\\]") | not)
             and (split("/") | all(. != "" and . != "." and . != ".."));
         def argv: type == "array" and length >= 1 and all(.[]; type == "string");
@@ -3245,14 +3258,24 @@ agent_answer_problems() {
         def source_ok: type == "object"
             and (.repo | text("\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z") and (split("/") | all(. != "." and . != "..")))
             and (.token | text("\\A[A-Za-z0-9._-]+\\z"))
-            and (.ref | text("\\Arefs/pull/[0-9]+/head\\z"))
-            and (.sha | text("\\A[0-9a-f]{40}\\z"))
+            and (if (.checkout // "sparse") == "sparse" then
+                    (.ref | text("\\Arefs/pull/[0-9]+/head\\z")) and (.sha | text("\\A[0-9a-f]{40}\\z"))
+                elif .checkout == "full" then (.ref | branch) and .sha == null
+                else false end)
             and (.git_ticket == null or (.git_ticket | text("\\Av1\\.[A-Za-z0-9_-]+\\.[0-9a-f]{64}\\z")));
         if type != "object" or (.bundle | type) != "object" then "answer"
         else
             [
                 (if .kind == "agent" then empty else "kind" end),
                 (if (.source | source_ok) then empty else "source" end),
+                (if .push == null
+                    or ((.source | type == "object" and .checkout == "full")
+                        and (.push | type == "object" and (.ref | branch)))
+                    then empty else "push" end),
+                (if .progress == null
+                    or ((.source | type == "object" and .checkout == "full") and .push != null
+                        and (.progress | type == "object" and (.path | note_path)))
+                    then empty else "progress" end),
                 (if (.cwd | text("\\A/workspace/\\.reviews/") and (.[20:] | split("/") | length == 2 and all(segment)))
                     then empty else "cwd" end),
                 (if (.dir | text("\\A/tmp/") and (.[5:] | segment)) then empty else "dir" end),
@@ -3268,7 +3291,115 @@ agent_answer_problems() {
     ' "$secret/token.json"
 }
 
-# usage: report_agent <status>   posts {ci_run_id, status, duration_s}; exits 1 when it was not delivered
+# Checks the push answer in $secret/token.json against the pane answer before any of it is kept: the repository
+# and the ref are the pane answer's own, the token and the ticket have the source's shapes, and the author fields
+# are printable, since all of them reach a git config root reads. Prints the names of the fields that fail.
+push_answer_problems() {
+    jq -r --slurpfile pane "$state/agent/answer.json" '
+        def text(pattern): type == "string" and test(pattern);
+        def printable: type == "string" and length >= 1 and length <= 256 and (test("[[:cntrl:]]") | not);
+        if type != "object" then "answer"
+        else
+            [
+                (if .kind == "agent_push" then empty else "kind" end),
+                (if (.push | type) != "object" then "push"
+                else
+                    .push | (
+                        (if .repo == $pane[0].source.repo then empty else "repo" end),
+                        (if (.token | text("\\A[A-Za-z0-9._-]+\\z")) then empty else "token" end),
+                        (if .ref == $pane[0].push.ref then empty else "ref" end),
+                        (if .git_ticket == null
+                            or (.git_ticket | text("\\Av1\\.[A-Za-z0-9_-]+\\.[0-9a-f]{64}\\z"))
+                            then empty else "git_ticket" end),
+                        (if (.author_name | printable) and (.author_email | printable) then empty else "author" end)
+                    )
+                end)
+            ] | join(",")
+        end
+    ' "$secret/token.json"
+}
+
+# usage: push_agent   (from run_agent, whose result and step it sets)
+# The second, single-use exchange and the push. run_agent calls it only after `ci-agent run` exited 0 or 10, which
+# reaped the pane, so the write token never exists beside the agent. ci-agent's output goes to the root-only log, and
+# only a branch that was pushed passes.
+push_agent() {
+    local problems
+    local code=0
+
+    # 1. A refusal (ask_token_door says a spent wait or a status other than 409 itself) ends the run as failed.
+    jq -n --arg id "$CI_RUN_ID" '{ci_run_id: $id, purpose: "push"}' >"$state/token-request.json"
+    ask_token_door agent 'push token' "$CI_AGENT_PUSH_WAIT_SECONDS"
+
+    case "$exchange_code" in
+        2??) ;;
+        *)
+            if [ "$exchange_code" = 409 ]; then
+                say "agent: push refused (${exchange_reason:-HTTP 409})"
+            fi
+            result=failed step=' (push token)'
+            return 0
+            ;;
+    esac
+
+    # 2. The answer's shape before any of it is kept; only field names reach the public log.
+    problems="$(push_answer_problems)"
+    if [ -n "$problems" ]; then
+        say "agent: the push answer has an unexpected shape ($problems)"
+        result=failed step=' (push token)'
+        return 0
+    fi
+
+    # 3. A root-only file beside the pane answer, under the directory ci-agent owns.
+    mv -- "$secret/token.json" "$state/agent/push.json"
+    chmod 0600 "$state/agent/push.json"
+    rm -f "$secret/token.json.status"
+
+    # 4. ci-agent commits, pushes and revokes the write token whatever happens. 0 pushed, 14 nothing to commit,
+    #    15 refused by a harness check, 16 the push itself failed; the public word is fixed per code, and it is the
+    #    push outcome the results carry.
+    ci-agent push "$state/agent/answer.json" "$state/agent/push.json" "$state/agent" 3>&- || code=$?
+
+    case "$code" in
+        0) agent_push=pushed result=passed ;;
+        14) agent_push=empty result=failed ;;
+        15) agent_push=refused result=failed ;;
+        *) agent_push=failed result=failed ;;
+    esac
+    step=" ($agent_push)"
+}
+
+# usage: agent_progress   prints what a pushing run adds to its results, {} for any other run
+# progress is {push, head_sha, note}: push the outcome push_agent set, null when no push was tried; head_sha what
+# ci-agent push named as the branch head, when it is a sha; note the progress note ci-agent run copied (already
+# stripped, cut and checked for secrets), read from the file so it never becomes an argument.
+agent_progress() {
+    local note=(--argjson note null)
+    local head=''
+
+    if [ "$agent_pushing" = false ]; then
+        echo '{}'
+        return 0
+    fi
+
+    if [ -f "$state/agent/agent-note" ]; then
+        note=(--rawfile note "$state/agent/agent-note")
+    fi
+    if [ -f "$state/agent/agent-pushed" ]; then
+        head="$(<"$state/agent/agent-pushed")"
+    fi
+
+    jq -n --arg push "$agent_push" --arg head "$head" "${note[@]}" '{
+        progress: {
+            push: (if $push == "" then null else $push end),
+            head_sha: (if $head | test("\\A[0-9a-f]{40}\\z") then $head else null end),
+            note: $note
+        }
+    }'
+}
+
+# usage: report_agent <status>   posts {ci_run_id, status, duration_s}, plus progress for a pushing run; exits 1
+#        when it was not delivered
 report_agent() {
     reporting=true
     rm -f "$secret/token.json" "$secret/token.json.status" "$state/agent/answer.json"
@@ -3280,11 +3411,15 @@ report_agent() {
         exit 1
     fi
 
-    # 2. What ci-agent left (the hand-off files carry the credential) goes before the token is minted.
+    # 2. A pushing run's progress is read from what ci-agent left, which then goes (the hand-off files carry the
+    #    credential) before the token is minted.
+    agent_progress >"$state/agent-progress.json"
     rm -rf "$state/agent"
 
     jq -n --arg id "$CI_RUN_ID" --arg status "$1" --argjson duration "$SECONDS" \
-        '{ci_run_id: $id, status: $status, duration_s: $duration}' >"$state/results.json"
+        --slurpfile extra "$state/agent-progress.json" \
+        '{ci_run_id: $id, status: $status, duration_s: $duration} + $extra[0]' >"$state/results.json"
+    rm -f "$state/agent-progress.json"
     oidc_config "$results_audience" "$secret/results.curl"
 
     if ! ci-post "$api/api/ci/results" "$secret/results.curl" "$state/results-response.json" "$state/results.json"; then
@@ -3373,6 +3508,11 @@ run_agent() {
         exit 1
     fi
 
+    # Read before ci-agent runs, so a developer run whose answer went missing fails instead of passing unpushed.
+    if jq -e '.push != null' "$answer" >/dev/null; then
+        agent_pushing=true
+    fi
+
     # 1. A cancel closes the row as errored too, reaped first.
     trap 'stop_agent 143' TERM
     trap 'stop_agent 130' INT
@@ -3397,6 +3537,19 @@ run_agent() {
         13) result=failed step=' (clone)' ;;
         *) result=failed step=' (error)' ;;
     esac
+
+    # 4. A developer run asks for its push token only once the run is over, done or cut by its time limit, so the
+    #    work of a timed out run is kept; any other end never asks. A timed out run stays errored whatever the push
+    #    said: errored is the end the server parks instead of retrying.
+    if [ "$agent_pushing" = true ]; then
+        case "$code" in
+            0) push_agent ;;
+            10)
+                push_agent
+                result=errored
+                ;;
+        esac
+    fi
 
     say "agent: finished, $result$step"
     report_agent "$result"

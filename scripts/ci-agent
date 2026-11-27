@@ -3,6 +3,7 @@
 # container, and leaves nothing of it running.
 #
 # usage: ci-agent run <answer-file> <state-dir>
+#        ci-agent push <answer-file> <push-answer-file> <state-dir>
 #
 # <answer-file> is the server's answer, already checked by ci-job, mode 0600
 # under <state-dir> (root only). Nothing else of the job is read, apart from
@@ -39,6 +40,29 @@
 # (refused); 13 when the clone failed or the ceiling ran out before it was
 # done or before the agent could start, 1 on anything else, including a
 # process left after the reap (failed).
+#
+# A full checkout (source.checkout "full", a developer run) clones source.ref
+# without the prune into a git dir root keeps at <state-dir>/agent-repo/.git,
+# outside cwd, so cwd holds no .git and the agent can reach neither the
+# config, the hooks nor the objects root's git later reads. The fetched sha is
+# written to <state-dir>/agent-base. Both stay when the run exits 0 or 10, for
+# push, and are removed on any other exit, a failed reap included. When such a
+# run's answer names progress.path, the file there under cwd is copied after the
+# reap to <state-dir>/agent-note (see copy_note), for ci-job's results only.
+#
+# push, after a full run that exited 0 or 10, commits the work tree as the bot
+# on that base and pushes <commit>:<push.ref>, never forced, with the write
+# token of <push-answer-file> in a 0600 git config. It refuses a tree that
+# holds a .git entry, a gitlink, a change under .github/ or a blob holding a
+# 16+ character value of the answer's env files or env map. The progress note
+# path is never committed: its index entry stays the base's, so a tree changed
+# only by the note is an unchanged tree. The write token
+# is revoked and its files removed whatever happens. A resumed checkout
+# (source.ref is push.ref) starts from the branch tip, so an unchanged tree is
+# already pushed and sends nothing. Exits 0 pushed, writing the branch head sha
+# to <state-dir>/agent-pushed; 14 when nothing changed on a fresh checkout
+# (empty), 15 on a refused tree (refused), 16 when the push itself failed, 1
+# on anything else (failed).
 set -euo pipefail
 
 agent_root=/run/ci-agent
@@ -46,6 +70,8 @@ git_base=https://github.com
 review_root=/workspace/.reviews
 plugin_root=/opt
 sandbox_uid=2000
+push_seconds=120
+note_bytes=16384
 
 # The server's review tree: everything, minus the root .claude folder (its
 # rules and CLAUDE.md kept), the root .mcp.json and the CLI config folders of
@@ -94,6 +120,7 @@ jq_resolve='def resolve:
 
 usage() {
     echo 'usage: ci-agent run <answer-file> <state-dir>' >&2
+    echo '       ci-agent push <answer-file> <push-answer-file> <state-dir>' >&2
     exit 2
 }
 
@@ -109,6 +136,13 @@ agent_finish() {
         code=1
     fi
     rm -rf "$handoff_dir" "$plugin_dir" "$state/agent-git.config" "$state/agent-revoke.curl" "$state/agent-bundle.tgz"
+    # A full checkout's git dir and base serve only a push, which follows a run that is done or that its time limit
+    # cut, so the work it did is not lost; never one whose reap failed.
+    rm -f "$state/agent-note"
+    case "$code" in
+        0 | 10) copy_note ;;
+        *) rm -rf "$state/agent-repo" "$state/agent-base" ;;
+    esac
 
     case "$code" in
         0) word='done' ;;
@@ -119,6 +153,77 @@ agent_finish() {
 
     printf 'ci: agent %s\n' "$word" >&3
     exit "$code"
+}
+
+# usage: note_path   the answer's progress.path when the run is a full checkout with a push and the path is
+#        relative safe segments; nothing otherwise
+note_path() {
+    jq -r '
+        select(.source.checkout == "full" and .push != null and (.progress | type == "object"))
+        | .progress.path
+        | select(type == "string" and length >= 1 and length <= 256
+            and (split("/") | all(test("\\A[A-Za-z0-9._-]+\\z") and . != "." and . != "..")))
+    ' "$answer"
+}
+
+# usage: copy_note   (from agent_finish, after the reap, on exit 0 or 10)
+# Copies the progress note of a full checkout to <state>/agent-note. The reap left nothing of uid 2000 running, so
+# the tree no longer moves; root still reads the file only when cwd and every directory under it on the way are real
+# directories and the file a regular one with a single link, so no symlink or hard link points the read at a file
+# the agent could not read itself, and no fifo blocks it. NUL bytes are stripped and the rest cut to note_bytes; a
+# note holding a secret of the hand-off files or the env map is dropped whole. Twice the cap is checked, so a secret
+# the cut would halve still drops the note. Nothing of the note reaches a log, and no outcome here changes the run's.
+copy_note() {
+    local path
+    local file="$cwd"
+    local part
+    local parts=()
+    local codes=()
+    local status=0
+
+    path="$(note_path)"
+    if [ -z "$path" ]; then
+        return 0
+    fi
+
+    # 1. Real directories down to a regular file with one link, nothing else.
+    IFS=/ read -r -a parts <<<"$path"
+    for part in "${parts[@]}"; do
+        if [ -L "$file" ] || ! [ -d "$file" ]; then
+            echo 'ci-agent: the progress note is not under real directories; not copied'
+            return 0
+        fi
+        file="$file/$part"
+    done
+    if [ -L "$file" ] || ! [ -f "$file" ] || [ -z "$(find "$file" -maxdepth 0 -type f -links 1)" ]; then
+        echo 'ci-agent: the progress note is not a regular file with one link; not copied'
+        return 0
+    fi
+
+    # 2. Without NUL bytes, at most twice the cap; head stopping early ends tr with SIGPIPE (141), which is no failure.
+    LC_ALL=C tr -d '\000' <"$file" | head -c $((note_bytes * 2)) >"$state/agent-note.read" \
+        || codes=("${PIPESTATUS[@]}")
+    case "${codes[*]}" in
+        '' | '141 0') ;;
+        *)
+            rm -f "$state/agent-note.read"
+            echo 'ci-agent: the progress note could not be read; not copied'
+            return 0
+            ;;
+    esac
+
+    # 3. A secret anywhere in what was read drops the whole note; through a file, as refused_change does.
+    write_secret_patterns
+    LC_ALL=C grep -qaF -f "$state/agent-secrets" "$state/agent-note.read" || status=$?
+    rm -f "$state/agent-secrets"
+    if [ "$status" != 1 ]; then
+        rm -f "$state/agent-note.read"
+        echo 'ci-agent: the progress note holds a secret or could not be checked; not copied'
+        return 0
+    fi
+
+    head -c "$note_bytes" "$state/agent-note.read" >"$state/agent-note"
+    rm -f "$state/agent-note.read"
 }
 
 # usage: budget <code>
@@ -228,24 +333,24 @@ fetch_bundle() {
     rm -f "$state/agent-bundle.tgz"
 }
 
-# The URL and the headers are written by printf, a builtin, so neither the
-# repository name nor the token becomes an argument of a command.
+# usage: write_git_access <answer-file> <.source|.push> <remote-config>
+# The headers go to the 0600 <state>/agent-git.config, the remote origin to
+# <remote-config> (that same file for a git dir root keeps, so no remote of
+# the fetch is left beside the push one). The URL and the headers are written
+# by printf, a builtin, so neither the repository name nor the token becomes
+# an argument of a command.
 write_git_access() {
+    local file="$1"
+    local field="$2"
+    local remote="$3"
     local ticket
     local basic
 
-    ticket="$(answer_field '.source.git_ticket // empty')"
+    ticket="$(jq -r "$field.git_ticket // empty" "$file")"
     basic="$({
         printf 'x-access-token:'
-        jq -j '.source.token' "$answer"
+        jq -j "$field.token" "$file"
     } | base64 | tr -d '\n')"
-
-    if [ -n "$ticket" ]; then
-        printf '[remote "origin"]\n\turl = %s/git\n' "${CI_API%/}" >>"$cwd/.git/config"
-    else
-        printf '[remote "origin"]\n\turl = %s/%s.git\n' "$git_base" "$(answer_field '.source.repo')" \
-            >>"$cwd/.git/config"
-    fi
 
     {
         printf '[http]\n'
@@ -254,36 +359,45 @@ write_git_access() {
             printf '\textraHeader = X-Ci-Ticket: %s\n' "$ticket"
         fi
     } >"$state/agent-git.config"
+
+    if [ -n "$ticket" ]; then
+        printf '[remote "origin"]\n\turl = %s/git\n' "${CI_API%/}" >>"$remote"
+    else
+        printf '[remote "origin"]\n\turl = %s/%s.git\n' "$git_base" "$(jq -r "$field.repo" "$file")" >>"$remote"
+    fi
 }
 
-# Only the fetch needs the source token, so it is revoked as soon as the fetch
-# is over, the way the run roles revoke theirs: through the Worker's /gh-token
-# with the ticket header when a git ticket is set, else at GitHub. The bearer
-# goes to ci-post in a 0600 curl config, never in argv, and only a token and a
-# ticket that cannot break out of a quoted header line are written into it. A
-# 401 means the token already stopped working. A failure is only logged: the
-# token expires by itself and the review can still run.
-revoke_source_token() {
+# usage: revoke_token <answer-file> <.source|.push>
+# The source token serves only the fetch and the write token only the push, so
+# each is revoked as soon as its git call is over, the way the run roles revoke
+# theirs: through the Worker's /gh-token with the ticket header when a git
+# ticket is set, else at GitHub. The bearer goes to ci-post in a 0600 curl
+# config, never in argv, and only a token and a ticket that cannot break out
+# of a quoted header line are written into it. A 401 means the token already
+# stopped working. A failure is only logged: the token expires by itself.
+revoke_token() {
+    local file="$1"
+    local field="$2"
     local url=https://api.github.com/installation/token
     local config="$state/agent-revoke.curl"
     local response="$state/agent-revoke.json"
     local status=none
 
-    if [ -n "$(answer_field '.source.git_ticket // empty')" ]; then
+    if [ -n "$(jq -r "$field.git_ticket // empty" "$file" 2>/dev/null)" ]; then
         url="${CI_API%/}/gh-token"
     fi
 
     if ! jq -er '
         def header_safe: type == "string" and test("\\A[A-Za-z0-9._-]+\\z");
-        .source
+        '"$field"'
         | select((.token | header_safe) and (.git_ticket == null or (.git_ticket | header_safe)))
         | "header = \"Authorization: Bearer \(.token)\"",
             "header = \"Accept: application/vnd.github+json\"",
             "header = \"X-GitHub-Api-Version: 2022-11-28\"",
             (.git_ticket // empty | "header = \"X-Ci-Ticket: \(.)\"")
-    ' "$answer" >"$config"; then
+    ' "$file" >"$config"; then
         rm -f "$config"
-        echo 'ci-agent: the source token was not revoked, it does not fit a header'
+        echo "ci-agent: the ${field#.} token was not revoked, it does not fit a header"
         return 0
     fi
 
@@ -296,29 +410,57 @@ revoke_source_token() {
 
     case "$status" in
         2?? | 401) ;;
-        *) echo "ci-agent: the source token revocation failed (HTTP $status)" ;;
+        *) echo "ci-agent: the ${field#.} token revocation failed (HTTP $status)" ;;
     esac
+}
+
+# usage: tree_git <global-config> <git-arg ...>
+# git on the root-only repository of a full checkout with cwd as its work tree. GIT_DIR names the repository, so
+# nothing the agent wrote in cwd is ever taken for one, and root reads no config but that repository's and
+# <global-config>.
+tree_git() {
+    local config="$1"
+
+    shift
+    GIT_DIR="$state/agent-repo/.git" GIT_WORK_TREE="$cwd" GIT_CONFIG_GLOBAL="$config" GIT_CONFIG_NOSYSTEM=1 \
+        GIT_TERMINAL_PROMPT=0 git -c credential.helper= "$@"
 }
 
 clone_review_tree() {
     local ref
     local sha
+    local checkout
+    local repo="$cwd"
+    local refspec
     local fetched
     local try
     local pause="${CI_FETCH_BACKOFF_SECONDS:-5}"
 
     ref="$(answer_field '.source.ref')"
     sha="$(answer_field '.source.sha')"
+    checkout="$(answer_field '.source.checkout // "sparse"')"
 
     # 1. Root owns the tree while it is built, so git never runs as root in a
-    #    directory another account owns.
+    #    directory another account owns. A full checkout's repository is root's
+    #    alone, beside the state and outside cwd, so the agent never reaches what
+    #    the push later reads.
     (umask 022 && mkdir -p "${cwd%/*}")
     install -d -m 0755 "$cwd"
-    git init --quiet "$cwd" || agent_finish 13
-    write_git_access
+    if [ "$checkout" = full ]; then
+        repo="$state/agent-repo"
+        refspec="+$ref:refs/source/head"
+        install -d -m 0700 "$repo"
+        git init --quiet "$repo" || agent_finish 13
+        write_git_access "$answer" .source "$state/agent-git.config"
+    else
+        refspec="+$sha:$ref"
+        git init --quiet "$cwd" || agent_finish 13
+        write_git_access "$answer" .source "$cwd/.git/config"
+    fi
 
-    # 2. The pinned commit, stored under the pull request ref. GitHub and the Worker's edge refuse a fetch now and
-    #    then (a 429 or a 5xx, which a run role's own fetch outlasts the same way), so it is tried up to four times,
+    # 2. The pinned commit, stored under the pull request ref; for a full checkout the branch head, stored under
+    #    refs/source/head. GitHub and the Worker's edge refuse a fetch now and then (a 429 or a 5xx, which a run
+    #    role's own fetch outlasts the same way), so it is tried up to four times,
     #    pausing 5, 10 and 20 seconds, while the ceiling lasts. The token is revoked whether or not the fetch worked,
     #    before anything can end the run, so a spent ceiling ends the tries, never the run, here.
     budget 13
@@ -326,7 +468,7 @@ clone_review_tree() {
     for try in 1 2 3 4; do
         if GIT_CONFIG_GLOBAL="$state/agent-git.config" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
             timeout --kill-after=15 "$left" \
-            git -C "$cwd" -c credential.helper= fetch --quiet --no-tags --depth=1 origin "+$sha:$ref"; then
+            git -C "$repo" -c credential.helper= fetch --quiet --no-tags --depth=1 origin "$refspec"; then
             fetched=true
             break
         fi
@@ -340,14 +482,21 @@ clone_review_tree() {
         fi
     done
     rm -f "$state/agent-git.config"
-    revoke_source_token
+    revoke_token "$answer" .source
     if [ "$fetched" = false ]; then
         agent_finish 13
     fi
 
-    # 3. The prune comes before the checkout, so no excluded file ever lands.
-    git -C "$cwd" sparse-checkout set --no-cone "${sparse_patterns[@]}" || agent_finish 13
-    git -C "$cwd" -c advice.detachedHead=false checkout --quiet --detach "$ref" || agent_finish 13
+    # 3. The prune comes before the checkout, so no excluded file ever lands. A full checkout is not pruned; its
+    #    fetched sha is the base the push commits on.
+    if [ "$checkout" = full ]; then
+        tree_git /dev/null rev-parse --verify --quiet 'refs/source/head^{commit}' >"$state/agent-base" \
+            || agent_finish 13
+        tree_git /dev/null -c advice.detachedHead=false checkout --quiet --detach refs/source/head || agent_finish 13
+    else
+        git -C "$cwd" sparse-checkout set --no-cone "${sparse_patterns[@]}" || agent_finish 13
+        git -C "$cwd" -c advice.detachedHead=false checkout --quiet --detach "$ref" || agent_finish 13
+    fi
 
     chown -R -h "$sandbox_uid:$sandbox_uid" "$cwd"
 }
@@ -371,6 +520,13 @@ run_sandboxed() {
         4 | 5) agent_finish 11 ;;
         *) agent_finish 1 ;;
     esac
+}
+
+# usage: is_review_dir <path>   true for <review root>/<segment>/<segment> and nothing else
+is_review_dir() {
+    local review="${1#"$review_root"/}"
+
+    [ "$review" != "$1" ] && [[ "$review" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && ! [[ "/$review/" =~ /\.\.?/ ]]
 }
 
 # usage: agent_run <answer-file> <state-dir>
@@ -407,9 +563,7 @@ agent_run() {
 
     # Root creates, inits and chowns cwd, so it is <review root>/<pr>/<slug> and nothing else, checked the same way.
     cwd="$(answer_field '.cwd')"
-    local review="${cwd#"$review_root"/}"
-    if [ "$review" = "$cwd" ] || ! [[ "$review" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
-        || [[ "/$review/" =~ /\.\.?/ ]]; then
+    if ! is_review_dir "$cwd"; then
         echo 'ci-agent: cwd is not one review directory'
         printf 'ci: agent failed\n' >&3
         exit 1
@@ -425,15 +579,196 @@ agent_run() {
     run_sandboxed
 }
 
+# usage: push_finish <code>
+# Revokes the write token, removes the push's files and the push answer and prints the one public line.
+push_finish() {
+    local code="$1"
+    local word
+
+    trap - EXIT
+    revoke_token "$push_answer" .push
+    rm -rf "$state/agent-repo" "$state/agent-base" "$state/agent-git.config" "$state/agent-secrets" \
+        "$state/agent-blob" "$state/agent-diff" "$push_answer"
+
+    case "$code" in
+        0) word=pushed ;;
+        14) word=empty ;;
+        15) word=refused ;;
+        *) word=failed ;;
+    esac
+
+    printf 'ci: agent %s\n' "$word" >&3
+    exit "$code"
+}
+
+# Every field of the push answer that reaches a git config, an argv or a commit, checked again against the pane
+# answer: ci-job checked both, but a newline here would start a new config key.
+push_answer_fits() {
+    jq -e --slurpfile pane "$answer" '
+        def text(pattern): type == "string" and test(pattern);
+        def printable: type == "string" and length >= 1 and length <= 256 and (test("[[:cntrl:]]") | not);
+        $pane[0].source.checkout == "full"
+        and (.push | type == "object")
+        and (.push.repo | text("\\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\z") and (split("/") | all(. != "." and . != "..")))
+        and .push.repo == $pane[0].source.repo
+        and (.push.ref | text("\\Arefs/heads/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\z") and (contains("..") | not))
+        and .push.ref == $pane[0].push.ref
+        and (.push.token | text("\\A[A-Za-z0-9._-]+\\z"))
+        and (.push.git_ticket == null or (.push.git_ticket | text("\\Av1\\.[A-Za-z0-9_-]+\\.[0-9a-f]{64}\\z")))
+        and (.push.author_name | printable)
+        and (.push.author_email | printable)
+    ' "$push_answer" >/dev/null
+}
+
+# usage: tree_has_git_entry   true when the work tree holds a .git of any case at any depth
+tree_has_git_entry() {
+    [ -n "$(find "$cwd" -iname .git -print -quit)" ]
+}
+
+# Writes <state>/agent-secrets, one fixed string per line: every value of 16 or more characters of a KEY=VALUE line
+# of the hand-off files (run.prompt is the task's own text, which a change may quote) and of the env map.
+write_secret_patterns() {
+    jq -r '
+        def unquote: if test("\\A\".*\"\\z") or test("\\A'"'"'.*'"'"'\\z") then .[1:-1] else . end;
+        [
+            (.dir_files[] | select(.name != "run.prompt") | .content | split("\n")[] | rtrimstr("\r")
+                | capture("\\A(export )?[A-Za-z_][A-Za-z0-9_]*=(?<value>.*)\\z") | .value | unquote),
+            (.env // {} | to_entries[] | .value | tostring | split("\n")[])
+        ]
+        | map(select(length >= 16)) | unique | .[]
+    ' "$answer" >"$state/agent-secrets"
+}
+
+# usage: refused_change <base>   prints why the staged tree is refused, nothing when it is not
+# A gitlink, a change under .github/ (workflows, but also the actions and scripts they run, which get the repository's
+# secrets) or a new blob holding a secret. A refusal names no path or value.
+refused_change() {
+    local base="$1"
+    local meta
+    local path
+    local mode
+    local blob
+    local status
+
+    # A diff that fails must fail the push, which a process substitution would hide as an empty diff.
+    tree_git /dev/null diff-index --cached --raw -z --no-renames "$base" >"$state/agent-diff" || return 1
+    while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+        read -r _ mode _ blob status <<<"$meta"
+        if [[ "$path" =~ ^\.github(/|$) ]]; then
+            echo 'a change under .github'
+            return 0
+        fi
+        if [ "$mode" = 160000 ]; then
+            echo 'a gitlink'
+            return 0
+        fi
+        if [ "$status" = D ]; then
+            continue
+        fi
+
+        # Through a file, not a pipe: grep -q stops reading early, and pipefail would read the broken pipe of
+        # cat-file as no match.
+        tree_git /dev/null cat-file blob "$blob" >"$state/agent-blob" || return 1
+        status=0
+        LC_ALL=C grep -qaF -f "$state/agent-secrets" "$state/agent-blob" || status=$?
+        case "$status" in
+            0)
+                echo 'a blob holding a secret'
+                return 0
+                ;;
+            1) ;;
+            *) return 1 ;;
+        esac
+    done <"$state/agent-diff"
+    rm -f "$state/agent-blob" "$state/agent-diff"
+}
+
+# usage: agent_push <answer-file> <push-answer-file> <state-dir>
+agent_push() {
+    answer="$1"
+    push_answer="$2"
+    state="$3"
+    local base
+    local ref
+    local tree
+    local reason
+    local commit
+    local note
+
+    umask 077
+    exec 3>&1
+    exec >>"$state/agent.log" 2>&1
+    trap 'push_finish 1' EXIT
+    rm -f "$state/agent-pushed"
+
+    # 1. What reaches a git config or an argv, and the repository the full run left.
+    cwd="$(answer_field '.cwd')"
+    if ! is_review_dir "$cwd" || ! push_answer_fits || ! [ -d "$state/agent-repo/.git" ] \
+        || ! [[ "$(cat "$state/agent-base" 2>/dev/null)" =~ ^[0-9a-f]{40}$ ]]; then
+        echo 'ci-agent: the push answer, cwd or the full checkout does not fit'
+        push_finish 1
+    fi
+    base="$(<"$state/agent-base")"
+    ref="$(jq -r '.push.ref' "$push_answer")"
+
+    # 2. A .git the agent planted could pose as a repository or carry its config; git never reads the tree with one.
+    if tree_has_git_entry; then
+        echo 'ci-agent: the work tree holds a .git entry'
+        push_finish 15
+    fi
+
+    # 3. The whole tree staged on the base the run checked out, the progress note path held at the base's entry (or
+    #    none), so the note travels in the results only. An unchanged tree has nothing to push: on a resumed checkout
+    #    the base is the push ref's own tip, so the branch already holds it.
+    tree_git /dev/null add -A || push_finish 1
+    note="$(note_path)" || push_finish 1
+    if [ -n "$note" ]; then
+        tree_git /dev/null --literal-pathspecs reset --quiet "$base" -- "$note" || push_finish 1
+    fi
+    tree="$(tree_git /dev/null write-tree)" || push_finish 1
+    if [ "$tree" = "$(tree_git /dev/null rev-parse "$base^{tree}")" ]; then
+        if [ "$(answer_field '.source.ref')" = "$ref" ]; then
+            printf '%s\n' "$base" >"$state/agent-pushed"
+            push_finish 0
+        fi
+        push_finish 14
+    fi
+
+    write_secret_patterns
+    reason="$(refused_change "$base")" || push_finish 1
+    if [ -n "$reason" ]; then
+        echo "ci-agent: the change holds $reason"
+        push_finish 15
+    fi
+
+    # 4. One commit by the bot whose only parent is the base, so a resumed branch moves forward.
+    commit="$(GIT_AUTHOR_NAME="$(jq -r '.push.author_name' "$push_answer")" \
+        GIT_AUTHOR_EMAIL="$(jq -r '.push.author_email' "$push_answer")" \
+        GIT_COMMITTER_NAME="$(jq -r '.push.author_name' "$push_answer")" \
+        GIT_COMMITTER_EMAIL="$(jq -r '.push.author_email' "$push_answer")" \
+        tree_git /dev/null commit-tree "$tree" -p "$base" -m 'Apply the agent changes')" || push_finish 1
+
+    # 5. Exactly <commit>:<push ref>, never forced; the write token only in the 0600 config.
+    write_git_access "$push_answer" .push "$state/agent-git.config"
+    if ! GIT_DIR="$state/agent-repo/.git" GIT_CONFIG_GLOBAL="$state/agent-git.config" GIT_CONFIG_NOSYSTEM=1 \
+        GIT_TERMINAL_PROMPT=0 timeout --kill-after=15 "$push_seconds" \
+        git -c credential.helper= push --quiet origin "$commit:$ref"; then
+        echo 'ci-agent: the push failed'
+        push_finish 16
+    fi
+    printf '%s\n' "$commit" >"$state/agent-pushed"
+    push_finish 0
+}
+
 main() {
     # Root resolves every command from root-owned directories only, as ci-job does.
     export PATH=/opt/ci:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-    if [ "$#" -ne 3 ] || [ "$1" != run ]; then
-        usage
-    fi
-
-    agent_run "$2" "$3"
+    case "${1:-} $#" in
+        'run 3') agent_run "$2" "$3" ;;
+        'push 4') agent_push "$2" "$3" "$4" ;;
+        *) usage ;;
+    esac
 }
 
 # Sourced by scripts/test/ci-agent.test.sh; run otherwise.
