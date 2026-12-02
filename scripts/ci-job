@@ -3243,14 +3243,17 @@ exchange_agent() {
 # pull request ref and a 40 hex sha (a sparse checkout, the default) or a branch ref and no sha (a full checkout),
 # and a git ticket or null, since the repository, ticket and ref reach a git config root reads and a newline there
 # would start a new key; a push, only on a full checkout, names a branch ref; a progress, only beside a push, names
-# the note root reads after the run, a relative path of safe segments. Everything else is ci-agent's to read. Prints
-# the names of the fields that fail.
+# the note root reads after the run, a relative path of safe segments; a drop, on the same terms, lists at most 8
+# paths of such segments, each with one optional trailing slash, that the push leaves out. Everything else is
+# ci-agent's to read. Prints the names of the fields that fail.
 agent_answer_problems() {
     jq -r '
         def text(pattern): type == "string" and test(pattern);
         def branch: text("\\Arefs/heads/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\z") and (contains("..") | not);
         def segment: text("\\A[A-Za-z0-9._-]+\\z") and . != "." and . != "..";
         def note_path: type == "string" and length >= 1 and length <= 256 and (split("/") | all(segment));
+        def drop_path: type == "string" and length >= 1 and length <= 256
+            and (sub("/\\z"; "") | length >= 1 and (split("/") | all(segment)));
         def plugin_path: type == "string" and length >= 1 and length <= 1024 and (test("[[:cntrl:]\\\\]") | not)
             and (split("/") | all(. != "" and . != "." and . != ".."));
         def argv: type == "array" and length >= 1 and all(.[]; type == "string");
@@ -3276,6 +3279,10 @@ agent_answer_problems() {
                     or ((.source | type == "object" and .checkout == "full") and .push != null
                         and (.progress | type == "object" and (.path | note_path)))
                     then empty else "progress" end),
+                (if .drop == null
+                    or ((.source | type == "object" and .checkout == "full") and .push != null
+                        and (.drop | type == "array" and length <= 8 and all(.[]; drop_path)))
+                    then empty else "drop" end),
                 (if (.cwd | text("\\A/workspace/\\.reviews/") and (.[20:] | split("/") | length == 2 and all(segment)))
                     then empty else "cwd" end),
                 (if (.dir | text("\\A/tmp/") and (.[5:] | segment)) then empty else "dir" end),
@@ -3317,6 +3324,29 @@ push_answer_problems() {
             ] | join(",")
         end
     ' "$secret/token.json"
+}
+
+# usage: note_parks   whether the copied progress note ends the run on a question or a plan for review, which the
+#        server parks for a later run to resume. Any such heading counts, fenced or not: keeping the drop paths on
+#        the branch one push longer is the safe side.
+note_parks() {
+    [ -f "$state/agent/agent-note" ] \
+        && grep -qE '^[[:space:]]*## (Question|Plan for review)[[:space:]]*$' "$state/agent/agent-note"
+}
+
+# usage: push_keeping_drops   (from run_agent) push_agent with the answer's drop paths taken out first. A run that
+#        is resumed from what it pushes (its time limit, a question, a plan for review) builds to what that branch
+#        holds, so the paths stay on it until a run ends on its own. A rewrite that fails pushes nothing and says so.
+push_keeping_drops() {
+    if jq 'del(.drop)' "$state/agent/answer.json" >"$state/agent/answer.next" \
+        && chmod 0600 "$state/agent/answer.next" \
+        && mv -f -- "$state/agent/answer.next" "$state/agent/answer.json"; then
+        push_agent
+        return 0
+    fi
+
+    say 'agent: push skipped (answer)'
+    agent_push=failed result=failed step=' (push)'
 }
 
 # usage: push_agent   (from run_agent, whose result and step it sets)
@@ -3543,9 +3573,15 @@ run_agent() {
     #    said: errored is the end the server parks instead of retrying.
     if [ "$agent_pushing" = true ]; then
         case "$code" in
-            0) push_agent ;;
+            0)
+                if note_parks; then
+                    push_keeping_drops
+                else
+                    push_agent
+                fi
+                ;;
             10)
-                push_agent
+                push_keeping_drops
                 result=errored
                 ;;
         esac

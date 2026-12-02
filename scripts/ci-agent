@@ -166,7 +166,22 @@ note_path() {
     ' "$answer"
 }
 
-# usage: copy_note   (from agent_finish, after the reap, on exit 0 or 10)
+# usage: drop_paths   the answer's drop entries, one per line: at most 8 paths of the note path's segments, each with
+#        one optional trailing slash. Fails on any other shape, so git never sees an entry that could climb out of
+#        the tree (`../x` makes git exit 128 even with --ignore-unmatch).
+drop_paths() {
+    jq -r '
+        .drop as $drop
+        | if $drop == null then empty
+        elif ($drop | type == "array" and length <= 8 and all(.[]; type == "string" and length >= 1 and length <= 256
+            and (sub("/\\z"; "") | length >= 1
+                and (split("/") | all(test("\\A[A-Za-z0-9._-]+\\z") and . != "." and . != "..")))))
+            then $drop[]
+        else error("drop") end
+    ' "$answer"
+}
+
+# usage: copy_note  (from agent_finish, after the reap, on exit 0 or 10)
 # Copies the progress note of a full checkout to <state>/agent-note. The reap left nothing of uid 2000 running, so
 # the tree no longer moves; root still reads the file only when cwd and every directory under it on the way are real
 # directories and the file a regular one with a single link, so no symlink or hard link points the read at a file
@@ -694,6 +709,10 @@ agent_push() {
     local reason
     local commit
     local note
+    local drops
+    local drop
+    local base_tree
+    local resumed
 
     umask 077
     exec 3>&1
@@ -718,16 +737,37 @@ agent_push() {
     fi
 
     # 3. The whole tree staged on the base the run checked out, the progress note path held at the base's entry (or
-    #    none), so the note travels in the results only. An unchanged tree has nothing to push: on a resumed checkout
+    #    none), so the note travels in the results only, and the answer's drop paths taken out of the index, so they
+    #    stay in the work tree and out of the commit. An unchanged tree has nothing to push: on a resumed checkout
     #    the base is the push ref's own tip, so the branch already holds it.
     tree_git /dev/null add -A || push_finish 1
     note="$(note_path)" || push_finish 1
+    drops="$(drop_paths)" || push_finish 1
     if [ -n "$note" ]; then
         tree_git /dev/null --literal-pathspecs reset --quiet "$base" -- "$note" || push_finish 1
     fi
+    base_tree="$(tree_git /dev/null rev-parse "$base^{tree}")" || push_finish 1
+    resumed=false
+    if [ "$(answer_field '.source.ref')" = "$ref" ]; then
+        resumed=true
+    fi
     tree="$(tree_git /dev/null write-tree)" || push_finish 1
-    if [ "$tree" = "$(tree_git /dev/null rev-parse "$base^{tree}")" ]; then
-        if [ "$(answer_field '.source.ref')" = "$ref" ]; then
+
+    # A fresh run that changed nothing pushes nothing, drop paths or not: they name files only the task branch holds.
+    if [ "$tree" = "$base_tree" ] && [ "$resumed" = false ]; then
+        push_finish 14
+    fi
+
+    # The drop paths leave the index, so a resumed run that changed nothing else still takes them off its branch.
+    if [ -n "$drops" ]; then
+        while IFS= read -r drop; do
+            tree_git /dev/null --literal-pathspecs rm -r --cached --quiet --ignore-unmatch -- "$drop" \
+                || push_finish 1
+        done <<<"$drops"
+        tree="$(tree_git /dev/null write-tree)" || push_finish 1
+    fi
+    if [ "$tree" = "$base_tree" ]; then
+        if [ "$resumed" = true ]; then
             printf '%s\n' "$base" >"$state/agent-pushed"
             push_finish 0
         fi
