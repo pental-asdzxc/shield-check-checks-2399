@@ -2069,8 +2069,13 @@ run_warm() {
 # list into contiguous runs, so a shard repeats at most the class it starts in
 # and the class it ends in.
 # The listing runs repository code, so it runs sandboxed; it is planning
-# input, not evidence, so it never reaches the uploaded logs.
+# input, not evidence, so it never reaches the uploaded logs. It takes the test
+# step's sandbox flags (--postgres): PHPUnit loads the suite's bootstrap before
+# it lists, and a bootstrap that connects would fail the listing and send every
+# shard through the whole suite.
+# usage: shard_split [--postgres]
 shard_split() {
+    local flags=("$@")
     local filter
     local timings="$state/class-timings.json"
     local basis='by duration'
@@ -2084,7 +2089,7 @@ shard_split() {
         printf '{}' >"$timings"
     fi
 
-    if ! stack_sandboxed list-tests -- php vendor/bin/phpunit --list-tests; then
+    if ! stack_sandboxed "${flags[@]}" list-tests -- php vendor/bin/phpunit --list-tests; then
         shard_args=()
         shard_mode=whole
         say 'shards: the listing failed, this shard runs the whole suite'
@@ -2144,7 +2149,7 @@ run_test() {
 
     shard_mode=''
     if [ "$php" = full ] && [ "$shards" -gt 1 ]; then
-        shard_split
+        shard_split "${flags[@]}"
         args+=("${shard_args[@]}")
     fi
     args+=(--log-junit "$out/junit.xml")

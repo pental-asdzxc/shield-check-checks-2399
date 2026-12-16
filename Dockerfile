@@ -133,8 +133,8 @@ COPY --from=php /php-deps.txt /tmp/php-deps.txt
 # The PostgreSQL server binaries are for suites that run against a real database: a job runs
 # initdb and pg_ctl as `ci` against a data directory of its own. The distribution's cluster is
 # switched off before the server package is configured, so no cluster exists and no service starts
-# at build time. The binaries live outside PATH. Docs, man pages and locales are dropped with the
-# apt lists.
+# at build time. The binaries live outside PATH. pgvector ships with them, so a suite can
+# `CREATE EXTENSION vector`. Docs, man pages and locales are dropped with the apt lists.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -156,7 +156,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         xz-utils \
         zip \
     && echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf \
-    && apt-get install -y --no-install-recommends postgresql-18 \
+    && apt-get install -y --no-install-recommends postgresql-18 postgresql-18-pgvector \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/locale /usr/share/i18n /var/cache/debconf/*-old /tmp/php-deps.txt
 
