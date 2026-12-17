@@ -55,7 +55,10 @@
 # box fetches the commit itself. prepare only names a cache nothing else can
 # seed; run makes an ephemeral Ed25519 key, trades the OIDC token and the
 # key's public half for a short-lived OpenSSH certificate (retrying while the
-# server answers 503), reaches the target the answer names with
+# server answers 503), knocks on the target's port until a TCP connect opens
+# (the only step that is ever tried again past the certificate, since a
+# session that opened may have run the box's script), reaches the target the
+# answer names with
 # StrictHostKeyChecking=yes against its pinned host key, passes the commit as
 # the ssh command (the box's principals file decides what that runs), and
 # reports passed, failed or errored. What the box prints stays in the root-only
@@ -125,6 +128,13 @@ CI_FETCH_JITTER_SECONDS="${CI_FETCH_JITTER_SECONDS:-5}"
 # session in the middle of the box's script.
 CI_DEPLOY_WAIT_SECONDS="${CI_DEPLOY_WAIT_SECONDS:-480}"
 CI_DEPLOY_CEILING_SECONDS="${CI_DEPLOY_CEILING_SECONDS:-1020}"
+# Before ssh or rsync opens a session, a deploy opens a bare TCP connection to
+# the target: this many seconds a try, tried again after each pause in
+# CI_DEPLOY_KNOCK_GAPS (three tries by default), all inside the ceiling. The
+# path from a hosted runner to the box has dropped connects for longer than
+# ssh's own ConnectTimeout.
+CI_DEPLOY_KNOCK_SECONDS="${CI_DEPLOY_KNOCK_SECONDS:-20}"
+CI_DEPLOY_KNOCK_GAPS="${CI_DEPLOY_KNOCK_GAPS:-10 30}"
 # A declared job's steps must be over by this many seconds after prepare's
 # first line, for the same 20 minute limit; only role job reads it.
 CI_JOB_CEILING_SECONDS="${CI_JOB_CEILING_SECONDS:-1020}"
@@ -3041,6 +3051,51 @@ deploy_within_ceiling() {
     CI_STATE_DIR="$state" timeout --kill-after=15 "$remaining" "$@"
 }
 
+# usage: knock_target <host> <port>
+# Opens and closes a bare TCP connection to the target, trying again after each pause in CI_DEPLOY_KNOCK_GAPS. ssh
+# exits 255 when its connect times out, and a 255 is never tried again because a session that did open may have run
+# the box's script; a knock opens no session, so trying it again is safe. Each failed try puts its UTC time in the
+# public log (never the host), so the next incident shows whether the path dropped the connect or the box stalled
+# after accepting it. The knock reads the banner before it closes, so sshd sees a client that left rather than a
+# reset. A try is made again only while the session after it would still get a minute and a full knock inside the
+# ceiling. Returns 1 when the target never answered and 2 when the ceiling left no time to knock at all.
+knock_target() {
+    local host="$1"
+    local port="$2"
+    local gaps=()
+    local tries
+    local try=0
+    local remaining
+    local seconds
+
+    read -r -a gaps <<<"$CI_DEPLOY_KNOCK_GAPS"
+    tries=$((${#gaps[@]} + 1))
+
+    while :; do
+        try=$((try + 1))
+        remaining=$((CI_DEPLOY_CEILING_SECONDS - SECONDS))
+        if [ "$remaining" -lt 1 ]; then
+            return 2
+        fi
+        seconds=$((remaining < CI_DEPLOY_KNOCK_SECONDS ? remaining : CI_DEPLOY_KNOCK_SECONDS))
+
+        # The host and port are the inner shell's arguments, never part of its script. A banner that does not come
+        # does not fail the knock: the connect is what it proves.
+        if timeout --kill-after=5 "$seconds" bash -c 'exec 9<>"/dev/tcp/$0/$1" && { read -r -t 5 -u 9 _ || true; }' \
+            "$host" "$port" 2>/dev/null; then
+            return 0
+        fi
+
+        say "deploy: the target did not answer (try $try of $tries, $(date -u +%H:%M:%SZ))"
+
+        if [ "$try" -ge "$tries" ] \
+            || [ $((CI_DEPLOY_CEILING_SECONDS - SECONDS - gaps[try - 1])) -lt $((CI_DEPLOY_KNOCK_SECONDS + 60)) ]; then
+            return 1
+        fi
+        sleep "${gaps[try - 1]}"
+    done
+}
+
 # usage: ship_artifact <host> <port> <login> <sha>
 # The rsync transport, for an answer deploy_answer_problems passed. The EXIT and signal traps go in before the
 # first secret reaches a file, so every way out (an error, an exit, a signal) leaves the tailnet and removes the run
@@ -3092,6 +3147,9 @@ ship_artifact() {
     elif [ -f "$run/secrets/SENTRY_AUTH_TOKEN" ] \
         && ! deploy_within_ceiling ci-ship sentry "$run/tree" "$run/secrets" "${sha:0:7}"; then
         say 'deploy: the source maps could not be uploaded'
+    elif [ -z "$reach_dir" ] && ! knock_target "$host" "$port"; then
+        # Over a tailnet the daemon's own join already proved the path, and its socket is not a TCP address.
+        say 'deploy: the target was not reached'
     else
         say 'deploy: shipping'
         deploy_within_ceiling ci-ship rsync "$run/tree" "$run/ssh_config" target "$port" || code=$?
@@ -3184,6 +3242,19 @@ run_deploy() {
     for setting in "${deploy_ssh[@]}"; do
         options+=(-o "$setting")
     done
+
+    knock_target "$host" "$port" || code=$?
+
+    if [ "$code" -ne 0 ]; then
+        if [ "$code" = 2 ]; then
+            say 'deploy: no time left to reach the target'
+        else
+            say 'deploy: the target never answered'
+        fi
+        say 'deploy: finished, errored'
+        report_deploy errored
+        return 0
+    fi
 
     say 'deploy: connecting'
 
