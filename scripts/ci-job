@@ -2935,18 +2935,22 @@ deploy_answer_problems() {
     ' "$secret/token.json"
 }
 
+# usage: report_deploy <status> [<reason> [<runner-ip>]]
+# An empty reason or address adds no key, never an empty one: the server checks both and an empty value is invalid.
 report_deploy() {
     reporting=true
     clean_deploy_run
 
-    jq -n --arg id "$CI_RUN_ID" --arg status "$1" --argjson duration "$SECONDS" '{
+    jq -n --arg id "$CI_RUN_ID" --arg status "$1" --arg reason "${2:-}" --arg ip "${3:-}" \
+        --argjson duration "$SECONDS" '{
         ci_run_id: $id,
         status: $status,
         duration_s: $duration,
         counts: {tests: 0, failures: 0, errors: 0, skipped: 0},
         failures: [],
         annotations: [],
-    }' >"$state/results.json"
+    } + (if $reason == "" then {} else {reason: $reason} end)
+      + (if $ip == "" then {} else {runner_ip: $ip} end)' >"$state/results.json"
 
     oidc_config "$results_audience" "$secret/results.curl"
 
@@ -3096,6 +3100,19 @@ knock_target() {
     done
 }
 
+# Prints the runner's public address as seen from outside, or nothing when it cannot be had or is no address. The box
+# sees no packet from a runner whose path drops, so the server logs this address to see whether dropping runners
+# share a range. It goes into the results only, never into a log line.
+runner_public_ip() {
+    local answer
+
+    answer="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+
+    if [ "${#answer}" -le 45 ] && [[ "$answer" =~ ^[0-9a-fA-F.:]+$ ]]; then
+        printf '%s\n' "$answer"
+    fi
+}
+
 # usage: ship_artifact <host> <port> <login> <sha>
 # The rsync transport, for an answer deploy_answer_problems passed. The EXIT and signal traps go in before the
 # first secret reaches a file, so every way out (an error, an exit, a signal) leaves the tailnet and removes the run
@@ -3112,7 +3129,10 @@ ship_artifact() {
     local run
     local reach_dir=''
     local code=0
+    local knock=0
     local result=errored
+    local reason=''
+    local ip=''
 
     reach="$(jq -r '.reach // "direct"' "$secret/token.json")"
     sha256="$(jq -r '.artifact.sha256' "$secret/token.json")"
@@ -3147,9 +3167,15 @@ ship_artifact() {
     elif [ -f "$run/secrets/SENTRY_AUTH_TOKEN" ] \
         && ! deploy_within_ceiling ci-ship sentry "$run/tree" "$run/secrets" "${sha:0:7}"; then
         say 'deploy: the source maps could not be uploaded'
-    elif [ -z "$reach_dir" ] && ! knock_target "$host" "$port"; then
+    elif [ -z "$reach_dir" ] && { knock_target "$host" "$port" || knock=$?; [ "$knock" -ne 0 ]; }; then
         # Over a tailnet the daemon's own join already proved the path, and its socket is not a TCP address.
         say 'deploy: the target was not reached'
+
+        # Only a target that never answered is unreachable; knock 2 is a spent ceiling.
+        if [ "$knock" = 1 ]; then
+            reason=unreachable
+            ip="$(runner_public_ip)"
+        fi
     else
         say 'deploy: shipping'
         deploy_within_ceiling ci-ship rsync "$run/tree" "$run/ssh_config" target "$port" || code=$?
@@ -3163,7 +3189,7 @@ ship_artifact() {
     fi
 
     say "deploy: finished, $result"
-    report_deploy "$result"
+    report_deploy "$result" "$reason" "$ip"
 }
 
 run_deploy() {
@@ -3178,6 +3204,8 @@ run_deploy() {
     local options=()
     local code=0
     local result
+    local reason=''
+    local ip=''
 
     say 'run'
 
@@ -3250,9 +3278,11 @@ run_deploy() {
             say 'deploy: no time left to reach the target'
         else
             say 'deploy: the target never answered'
+            reason=unreachable
+            ip="$(runner_public_ip)"
         fi
         say 'deploy: finished, errored'
-        report_deploy errored
+        report_deploy errored "$reason" "$ip"
         return 0
     fi
 
