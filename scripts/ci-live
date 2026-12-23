@@ -32,10 +32,14 @@
 # racing writer) and a 200 without next_offset are tried again; 413 (the job's
 # log budget) and 422 end the stream.
 #
-# Every request is a single try of at most 10 s; a round runs every
-# CI_LIVE_INTERVAL_SECONDS (default 2) and sends up to 8 chunks while the
-# server keeps answering. No errexit: a step that fails waits for the next
-# round, and ci-job kills this process when its time is up.
+# Every request is a single try of at most 10 s. A round runs every
+# CI_LIVE_INTERVAL_SECONDS, default 15: each request counts against the Worker
+# account's daily cap, and at 2 s the log chunks were 71% of a day's. A round
+# sends up to 8 chunks while the server keeps answering and the window leaves
+# text behind; lines written since wait for the next round, so a growing log is
+# not chased line by line. The wait between rounds ends as soon as ci-job asks to
+# stop, so the last flush keeps its whole time. No errexit: a step that fails
+# waits for the next round, and ci-job kills this process when its time is up.
 set -u
 
 usage() {
@@ -65,7 +69,7 @@ api="$1"
 state="$2"
 secret="$3"
 live="$state/live"
-interval="${CI_LIVE_INTERVAL_SECONDS:-2}"
+interval="${CI_LIVE_INTERVAL_SECONDS:-15}"
 events_file="$live/events.ndjson"
 events_config="$secret/live-events.curl"
 chunk_config="$secret/live-chunk.curl"
@@ -74,6 +78,8 @@ pending="$live/chunk.txt"
 acked=0
 offset=0
 chunks=true
+# Whether the window cut the last chunk short, so more text is ready behind it.
+backlog=false
 
 export CI_POST_SINGLE_TRY_SECONDS=10
 trap '' PIPE
@@ -89,7 +95,8 @@ write_config() {
 }
 
 # Prints the next complete lines of the step logs, at most about 64 KiB, and
-# moves the cursor in <live>/cursor.json past them. Only lines of the order
+# moves the cursor in <live>/cursor.json past them; its `backlog` says whether
+# the window cut it short with more to send. Only lines of the order
 # file that end in a newline count: ci-job may be writing the next one. Once
 # <live>/stop exists every step has ended, so the last log counts as finished.
 next_lines() {
@@ -114,6 +121,7 @@ if (! is_array($cursor)) {
 }
 
 $out = '';
+$cursor['backlog'] = false;
 
 while ($cursor['entry'] < count($names) && strlen($out) < $window) {
     $name = $names[$cursor['entry']];
@@ -161,6 +169,8 @@ while ($cursor['entry'] < count($names) && strlen($out) < $window) {
         $text = $newline === false ? $piece."\n" : $piece;
 
         if ($out !== '' && strlen($out) + strlen($text) > $window) {
+            $cursor['backlog'] = true;
+
             break;
         }
 
@@ -178,6 +188,10 @@ while ($cursor['entry'] < count($names) && strlen($out) < $window) {
     $cursor['entry']++;
     $cursor['pos'] = null;
     $cursor['skipping'] = false;
+}
+
+if (strlen($out) >= $window) {
+    $cursor['backlog'] = true;
 }
 
 echo $out;
@@ -249,6 +263,7 @@ build_chunk() {
     if [ ! -s "$raw" ]; then
         return 1
     fi
+    backlog="$(jq -r '.backlog' "$live/cursor.json" 2>/dev/null)"
     redact "$secret/redact" <"$raw" >"$pending.tmp" || return 1
     mv "$pending.tmp" "$pending" || return 1
     rm -f "$raw"
@@ -328,11 +343,12 @@ while :; do
     for _ in 1 2 3 4 5 6 7 8; do
         send_chunk || break
         # A slow door must not push the final flush past ci-job's bound: stop is looked at between chunks.
-        if [ -e "$live/stop" ]; then
+        if [ "$backlog" != true ] || [ -e "$live/stop" ]; then
             break
         fi
     done
-    if [ ! -e "$live/stop" ]; then
-        sleep "$interval"
-    fi
+    next_round=$((SECONDS + interval))
+    while [ ! -e "$live/stop" ] && [ "$SECONDS" -lt "$next_round" ]; do
+        sleep 0.5
+    done
 done
