@@ -233,9 +233,10 @@ RUN sentry_version=3.8.2 \
 
 # The native linux-x64 binary from the release bucket, not the npm package: no node runtime
 # dependency and no install scripts. The checksum is the linux-x64 entry of that version's
-# manifest.json. Root-owned, so a job running as `ci` cannot replace it.
-RUN claude_version=2.1.326 \
-    && claude_sha256=b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37 \
+# manifest.json. Root-owned, so a job running as `ci` cannot replace it. claude-stable-pool.yml moves
+# both values forward and matches these two lines by their shape.
+RUN claude_version=2.1.354 \
+    && claude_sha256=90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5 \
     && curl -fsSLo /usr/local/bin/claude "https://downloads.claude.ai/claude-code-releases/${claude_version}/linux-x64/claude" \
     && echo "${claude_sha256}  /usr/local/bin/claude" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/claude
