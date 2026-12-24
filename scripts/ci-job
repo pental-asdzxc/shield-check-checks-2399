@@ -98,7 +98,8 @@
 # errored means the run ran out of time or was cut by a signal or a cancel, and
 # the server does not retry it; failed covers every other end, an answer that
 # never arrived or was refused, a bundle or clone failure, an internal error,
-# and the server retries the review on Docker. Nothing of the answer, its files
+# and the server retries the review: on Docker, or once more on the pool when
+# clone_failure (one fixed word) says the clone failed. Nothing of the answer, its files
 # or ci-agent's output reaches the public log.
 #
 # Exits 0 once the server accepted the results, whatever their status, so the
@@ -1327,7 +1328,7 @@ on_error() {
     fi
 
     # An agent's source token is ci-agent's to use, never this script's to revoke; a Running row is closed as failed
-    # (the review never completed, so the server retries it on Docker).
+    # (the review never completed, so the server retries it).
     if [ "$agent_job" = true ]; then
         if [ "$agent_started" = true ]; then
             report_agent failed
@@ -3534,9 +3535,11 @@ agent_progress() {
     }'
 }
 
-# usage: report_agent <status>   posts {ci_run_id, status, duration_s}, plus progress for a pushing run; exits 1
-#        when it was not delivered
+# usage: report_agent <status>   posts {ci_run_id, status, duration_s}, plus progress for a pushing run and
+#        clone_failure when ci-agent left why its fetch failed; exits 1 when it was not delivered
 report_agent() {
+    local clone_failure=''
+
     reporting=true
     rm -f "$secret/token.json" "$secret/token.json.status" "$state/agent/answer.json"
 
@@ -3550,11 +3553,15 @@ report_agent() {
     # 2. A pushing run's progress is read from what ci-agent left, which then goes (the hand-off files carry the
     #    credential) before the token is minted.
     agent_progress >"$state/agent-progress.json"
+    if [ -f "$state/agent/clone-failure" ]; then
+        clone_failure="$(<"$state/agent/clone-failure")"
+    fi
     rm -rf "$state/agent"
 
     jq -n --arg id "$CI_RUN_ID" --arg status "$1" --argjson duration "$SECONDS" \
-        --slurpfile extra "$state/agent-progress.json" \
-        '{ci_run_id: $id, status: $status, duration_s: $duration} + $extra[0]' >"$state/results.json"
+        --arg clone "$clone_failure" --slurpfile extra "$state/agent-progress.json" \
+        '{ci_run_id: $id, status: $status, duration_s: $duration} + $extra[0]
+            + (if $clone == "" then {} else {clone_failure: $clone} end)' >"$state/results.json"
     rm -f "$state/agent-progress.json"
     oidc_config "$results_audience" "$secret/results.curl"
 
@@ -3661,7 +3668,7 @@ run_agent() {
     # 3. ci-agent exits 0 when the daemon exited 0 in time, 10 out of time or killed, 11 when start or prompt was
     #    refused, 12 on a refused bundle and 13 on a failed clone. Only 10 is errored: the server reads errored as
     #    "the review ran out of time, do not retry", and any other end, whatever kept the agent from running,
-    #    is failed so the review starts again on Docker.
+    #    is failed so the review starts again.
     #    The public line names the step that ended it in a fixed word (never ci-agent's own output), since the
     #    private logs die with the container.
     step=''
