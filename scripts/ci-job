@@ -5,8 +5,9 @@
 #
 # prepare  trades an OIDC token (aud CI_TOKEN_AUDIENCE) for the job's facts, the
 #          repository's manifest block for this job's stack and a short-lived
-#          installation token, fetches the private head and base commits with
-#          it, revokes it, resolves the manifest's directory, lets the
+#          installation token, fetches the private head commit with it (and the
+#          base, only when a scope script will read it), revokes it, resolves
+#          the manifest's directory, lets the
 #          repository's own scope script decide the scope (as uid 2000; in pr
 #          mode the base commit's copy of it), removes .git, and writes
 #          cache_key, cache_scope and mode to $GITHUB_OUTPUT (masked). ci.yml
@@ -161,6 +162,7 @@ results_audience="${CI_RESULTS_AUDIENCE:-}"
 
 phase=''
 status=errored
+stack=''
 base_sha=''
 merge_base_sha=''
 last_log=''
@@ -1640,6 +1642,13 @@ SH
     fi
     git -C "$tree" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
 
+    # Only the scope script reads another commit. A second depth 1 fetch shares
+    # nothing with the first, so it downloads about the whole tree again (as
+    # long as the head took) and is one more request GitHub can refuse.
+    if [ -z "$(scope_script_path)" ]; then
+        return 0
+    fi
+
     # The scope script diffs two trees, so it needs the base too; without one
     # it runs everything, the same as ci.yml.
     if [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] && [[ ! "$base_sha" =~ ^0+$ ]] && [ "$base_sha" != "$head_sha" ]; then
@@ -1659,6 +1668,14 @@ fetch_merge_base() {
         && ! git -C "$tree" cat-file -e "$merge_base_sha^{commit}" 2>/dev/null \
         && ! fetch_commit "$merge_base_sha"; then
         merge_base_sha=''
+    fi
+}
+
+# Prints the path of the stack's scope script, or nothing when it has none (a
+# build has no stack, and only a laravel stack may declare one).
+scope_script_path() {
+    if [ "$stack" = laravel ]; then
+        jq -r '.scope_script // ""' "$state/stack.json"
     fi
 }
 
@@ -1689,8 +1706,8 @@ stage_scope_script() {
 
     rm -f "$scope_file"
 
-    scope_script="$(jq -r '.scope_script // ""' "$state/stack.json")"
-    if [ "$mode" != pr ] || [ "$stack" != laravel ] || [ -z "$scope_script" ]; then
+    scope_script="$(scope_script_path)"
+    if [ "$mode" != pr ] || [ -z "$scope_script" ]; then
         return 0
     fi
     if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || [[ "$base_sha" =~ ^0+$ ]]; then
@@ -1719,8 +1736,8 @@ decide_scope() {
     filter=''
     pint_base=''
 
-    scope_script="$(jq -r '.scope_script // ""' "$state/stack.json")"
-    if [ "$stack" != laravel ] || [ -z "$scope_script" ]; then
+    scope_script="$(scope_script_path)"
+    if [ -z "$scope_script" ]; then
         return 0
     fi
     scoped=true
@@ -2225,6 +2242,35 @@ run_flutter_warm() {
     fi
 }
 
+# Prints the default Flutter test command: this shard's share of the test
+# files, each file on exactly one shard. The --total-shards flag cuts the tests
+# inside each file instead, so every shard compiles the whole suite and another
+# shard saves little. The files are dealt by size, heaviest first onto the
+# lightest shard; every shard sees the same tree, so all deal the same way. A
+# shard left without a file fails: without a path the runner takes every file.
+default_flutter_test() {
+    cat <<'SH'
+set -euo pipefail
+list="$(
+    find test -type f -name '*_test.dart' -exec wc -c {} + \
+        | awk '{ size = $1; if (sub(/^ *[0-9]+ test\//, "test/")) print size "\t" $0 }' \
+        | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2 \
+        | awk -F '\t' -v shards="$CI_SHARDS" -v shard="$CI_SHARD" '{
+            lightest = 1
+            for (i = 2; i <= shards; i++) if (load[i] + 0 < load[lightest] + 0) lightest = i
+            load[lightest] += $1
+            if (lightest == shard) print $2
+        }'
+)"
+if [ -z "$list" ]; then
+    echo "no test file for shard $CI_SHARD of $CI_SHARDS" >&2
+    exit 1
+fi
+mapfile -t files <<<"$list"
+flutter test --file-reporter "json:$CI_REPORT_DIR/flutter.json" "${files[@]}"
+SH
+}
+
 # Prints the manifest's test command, or the default. Both expand inside the
 # sandbox, from the CI_* environment. An override that runs `flutter test`
 # without --file-reporter leaves collect_report nothing to read (every count
@@ -2236,7 +2282,7 @@ flutter_test_command() {
 
     command="$(jq -r '.test.command // empty' "$state/stack.json")"
     if [ -z "$command" ]; then
-        command='flutter test --total-shards "$CI_SHARDS" --shard-index "$((CI_SHARD - 1))" --file-reporter "json:$CI_REPORT_DIR/flutter.json"'
+        command="$(default_flutter_test)"
     fi
 
     if [[ "$command" == *'flutter test'* ]] && [[ "$command" != *--file-reporter* ]]; then
