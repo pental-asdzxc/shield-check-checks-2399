@@ -122,6 +122,12 @@ sandbox_uid=2000
 # up to CI_FETCH_JITTER_SECONDS so shards refused together retry apart.
 CI_FETCH_BACKOFF_SECONDS="${CI_FETCH_BACKOFF_SECONDS:-10}"
 CI_FETCH_JITTER_SECONDS="${CI_FETCH_JITTER_SECONDS:-5}"
+# A healthy fetch moves several MB a second and is never silent for more than
+# a second or two. One that stays under this many bytes a second for this long
+# has hung (some took ten minutes to move 14 MB) and is cut and tried again.
+# git starts this clock once the connection stands, so connecting is not in it.
+CI_FETCH_STALL_BYTES="${CI_FETCH_STALL_BYTES:-512000}"
+CI_FETCH_STALL_SECONDS="${CI_FETCH_STALL_SECONDS:-15}"
 # A deploy job waits this long for its certificate (the server answers 503 while
 # another deploy of the target still runs or the commit's head cannot be read;
 # one try of ci-post can run up to 240 s past it), and must have reported by the
@@ -1175,7 +1181,8 @@ build_payload() {
                 failures: ($failures[:$max_failures] | map(.message |= .[:$max_message])),
                 annotations: ($s.annotations[:$max_annotations] | map(.message |= .[:$max_message])),
             }
-            # Evidence, never the verdict: the last tier drops them with the failures.
+            # The server lists them and may fail a pull request run by them; the last tier drops them
+            # with the failures.
             + (if $max_failures > 0 and ($s.slow_tests // [] | length) > 0
                 then {slow_tests: $s.slow_tests} else {} end)
             + (if $max_failures > 0 and ($s.class_timings // {} | length) > 0
@@ -1386,6 +1393,8 @@ exchange_token() {
         def shell_text: type == "string" and length > 0 and all(explode[]; . != 0);
         def commands: type == "array" and all(.[]; shell_text);
         def optional(check): . == null or check;
+        def skipped($dir): type == "array" and length >= 1 and length <= 20
+            and all(.[]; relative_path and (. as $entry | "\($dir)/" | startswith("\($entry)/") | not));
         def proxied: [.features | objects | .git_proxy == true] | any;
         def laravel_block:
             (.dir == "." or (.dir | relative_path))
@@ -1394,6 +1403,8 @@ exchange_token() {
             and (.aux | optional(commands))
             and (.services | optional(type == "array" and all(.[]; . == "postgres")))
             and (.scope_script | optional(relative_path))
+            and (.dir as $dir | .skip | optional(skipped($dir)))
+            and (.skip == null or .scope_script == null)
             and (.test | type == "object")
             and (.test.shards | type == "number" and . >= 1 and . <= 8 and . == floor)
             and (.test.filter_script | optional(relative_path));
@@ -1403,6 +1414,7 @@ exchange_token() {
             and (.lint | commands)
             and (.test | type == "object")
             and (.test.shards | type == "number" and . >= 1 and . <= 8 and . == floor)
+            and (.dir as $dir | .skip | optional(skipped($dir)))
             and (.test.command | optional(shell_text));
         # A declared job is unsharded and names its stack outright; its steps
         # and number exist on no other role, so a stray one is refused.
@@ -1599,25 +1611,60 @@ git_with_token() {
     fi
 }
 
-# One commit at depth 1. GitHub refuses a burst of shard fetches now and then
-# with a 429 that can outlast 15 s, and the edge a 5xx; five tries over about
-# two minutes (10, 20, 40, 60 s plus jitter) outlast it, and a refusal that
-# lasts still fails the job.
-fetch_commit() {
+# usage: git_downloading <git argument ...>
+# Runs a git command that downloads. GitHub refuses a burst of shard fetches
+# now and then with a 429 that can outlast 15 s, and the edge a 5xx; five
+# tries over about two minutes (10, 20, 40, 60 s plus jitter) outlast it, and
+# a refusal that lasts still fails the job. A try that hung is cut by git's
+# low speed limit and repeated after the jitter alone, since waiting mends
+# nothing there; the last try has no limit, so an edge that is slow for
+# everybody still ends.
+git_downloading() {
     local try
+    local started
     local pause="$CI_FETCH_BACKOFF_SECONDS"
+    local floor="$CI_FETCH_STALL_BYTES"
 
     for try in 1 2 3 4 5; do
-        if git_with_token fetch --quiet --no-tags --depth=1 origin "$1"; then
+        if [ "$try" = 5 ]; then
+            floor=0
+        fi
+        started="$SECONDS"
+        if GIT_HTTP_LOW_SPEED_LIMIT="$floor" GIT_HTTP_LOW_SPEED_TIME="$CI_FETCH_STALL_SECONDS" git_with_token "$@"; then
             return 0
         fi
-        if [ "$try" -lt 5 ]; then
-            sleep "$((pause + RANDOM % (CI_FETCH_JITTER_SECONDS + 1)))"
-            pause=$((pause * 2 > 60 ? 60 : pause * 2))
+        if [ "$try" = 5 ]; then
+            break
         fi
+        if [ "$((SECONDS - started))" -ge "$CI_FETCH_STALL_SECONDS" ]; then
+            say "a fetch failed after $((SECONDS - started)) s, trying again"
+            sleep "$((RANDOM % (CI_FETCH_JITTER_SECONDS + 1)))"
+            continue
+        fi
+        sleep "$((pause + RANDOM % (CI_FETCH_JITTER_SECONDS + 1)))"
+        pause=$((pause * 2 > 60 ? 60 : pause * 2))
     done
 
     return 1
+}
+
+# usage: fetch_commit <sha> [git fetch option ...]   one commit at depth 1
+fetch_commit() {
+    git_downloading fetch --quiet --no-tags --depth=1 "${@:2}" origin "$1"
+}
+
+# Checks the head out without the directories the stack skips: the commit
+# comes without file contents, and the checkout downloads those of the files
+# it writes, so a skipped directory costs nothing. GitHub is silent for up to
+# 16 s while it packs 25,000 files, so the checkout may stall twice as long.
+# Every pattern is a path of the shape exchange_token checked, never a glob.
+checkout_without_skipped() {
+    fetch_commit "$head_sha" --filter=blob:none || return 1
+    git -C "$tree" config core.sparseCheckout true
+    mkdir -p "$tree/.git/info"
+    jq -r '"/*", (.skip[] | "!/\(.)/")' "$state/stack.json" >"$tree/.git/info/sparse-checkout"
+    CI_FETCH_STALL_SECONDS="$((CI_FETCH_STALL_SECONDS * 2))" \
+        git_downloading -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
 }
 
 fetch_source() {
@@ -1634,7 +1681,17 @@ SH
 
     # Every lost head fetch counts as transient, a gone commit or a refused
     # token too: git prints only the status, and a wrong guess costs at most
-    # the server's two retries.
+    # the server's two retries. A stack that skips directories has no scope
+    # script, so its job reads no other commit.
+    if [ "$(jq '.skip // [] | length' "$state/stack.json")" -gt 0 ]; then
+        if ! checkout_without_skipped; then
+            say 'fetching the head commit failed'
+            failure_reason=transient
+            return 1
+        fi
+
+        return 0
+    fi
     if ! fetch_commit "$head_sha"; then
         say 'fetching the head commit failed'
         failure_reason=transient
